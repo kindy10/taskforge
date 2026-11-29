@@ -178,10 +178,16 @@ class Worker:
             if handler is None:
                 raise ValueError(f"No handler registered for job_type='{job_type}'")
 
-            # 2. Execute the user's async handler
-            await handler(payload)
 
-            # 3. Mark completed in PostgreSQL and remove from Redis processing set
+            #2 .Start background lease heartbeat and execute the user's async handler
+            heartbeat_task = asyncio.create_task(self._heartbeat_loop(job_id))
+            try:
+                await handler( payload)
+            finally:
+                heartbeat_task.cancel()
+                await asyncio.gather(heartbeat_task, return_exceptions= True)
+
+            # 3. Mark completed in PostgresSQL and remove from Redis processing set
             async with await psycopg.AsyncConnection.connect(self.postgres_dsn) as conn:
                 async with conn.cursor() as cur:
                     await cur.execute(
@@ -219,3 +225,28 @@ class Worker:
         finally:
             # Always release the semaphore slot so the worker can claim the next job
             self._semaphore.release()
+
+    async def _heartbeat_loop(self, job_id: str) -> None:
+        """
+        Periodically renew the Redis lease while a job handler is still running.
+        Interval is set to ~1/3 of the lease duration to leave safety margin.
+        """
+        interval_sec = max(0.05, (self.lease_duration_ms / 1000.0) / 3.0)
+        try:
+            while not self._stop_event.is_set():
+                await asyncio.sleep(interval_sec)
+                renewed = await self.scripts.renew_lease(
+                    job_id=job_id,
+                    queue_name=self.queue_name,
+                    lease_duration_ms=self.lease_duration_ms,
+                )
+                if not renewed:
+                    logger.warning(
+                        "Job %s lease could not be renewed on worker %s (already acked or reaped)",
+                        job_id,
+                        self.worker_id,
+                    )
+                    break
+        except asyncio.CancelledError:
+            # Expected when the job handler finishes and cancels the heartbeat task
+            raise
