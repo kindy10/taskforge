@@ -20,6 +20,9 @@ class RedisQueueScripts:
         self._ack_script = self.redis_client.register_script(
             (LUA_DIR / "ack_job.lua").read_text(encoding="utf-8")
         )
+        self._renew_lease_script = self.redis_client.register_script(
+            (LUA_DIR / "renew_lease.lua").read_text(encoding="utf-8")
+        )
 
     @staticmethod
     def _ready_key(queue_name: str) -> str:
@@ -60,3 +63,23 @@ class RedisQueueScripts:
             args=[job_id]
         )
         return bool(removed)
+
+
+    async def renew_lease(
+        self,
+        job_id: str,
+        queue_name: str = "default",
+        lease_duration_ms: int = 30_000,
+    ) -> bool:
+        """
+        Extend an active job's lease in `processing` if it still holds a lease.
+
+        Returns:
+            True if the lease score was updated, False if the job was no longer leased.
+        """
+        new_lease_expires_at_ms = int(time.time() * 1000) + lease_duration_ms
+        renewed = await self._renew_lease_script(
+            keys=[self._processing_key(queue_name)],
+            args=[job_id, new_lease_expires_at_ms],
+        )
+        return bool(renewed)
