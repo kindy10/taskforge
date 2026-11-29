@@ -23,6 +23,9 @@ class RedisQueueScripts:
         self._renew_lease_script = self.redis_client.register_script(
             (LUA_DIR / "renew_lease.lua").read_text(encoding="utf-8")
         )
+        self._reap_expired_script = self.redis_client.register_script(
+            (LUA_DIR / "reap_expired.lua").read_text(encoding="utf-8")
+        )
 
     @staticmethod
     def _ready_key(queue_name: str) -> str:
@@ -83,3 +86,21 @@ class RedisQueueScripts:
             args=[job_id, new_lease_expires_at_ms],
         )
         return bool(renewed)
+
+    async def reap_expired_jobs(
+            self,
+            queue_name:str = "default",
+            batch_size: int = 100,
+    ) ->list[str]:
+        """
+        Atomically move expired jobs from 'processing' back to 'ready'.
+
+        Returns:
+            List of reaped job_id strings.
+        """
+        now_ms = int(time.time()*1000)
+        reaped = await self._reap_expired_script(
+            keys=[self._processing_key(queue_name), self._ready_key(queue_name)],
+            args=[now_ms, batch_size],
+        )
+        return list(reaped)
