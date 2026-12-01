@@ -42,6 +42,11 @@ class Reaper:
             queue_name=self.queue_name,
             batch_size=self.batch_size,
         )
+        # Also promote any delayed or retrying jobs whose scheduled time has arrived
+        prometed_ids = await self.scripts.promote_delayed_jobs(
+            queue_name=self.queue_name,
+            batch_size=self.batch_size,
+        )
 
         if reaped_ids:
             logger.warning(
@@ -64,6 +69,13 @@ class Reaper:
                         (reaped_ids,),
                     )
                 await conn.commit()
+
+        if prometed_ids:
+            logger.info(
+                "Reaper promoted %d delayed job(s) to ready on queue '%s'",
+                len(prometed_ids),
+                self.queue_name,
+            )
 
         return reaped_ids
 
