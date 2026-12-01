@@ -9,7 +9,11 @@ from pydantic import BaseModel, Field
 from taskforge.config import POSTGRES_DSN
 from taskforge.queue_client import QueueClient
 from taskforge.redis_scripts import RedisQueueScripts
+from pathlib import Path
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import HTMLResponse
 
+DASHBOARD_HTML_PATH = Path(__file__).parent / "static" / "dashboard.html"
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -64,6 +68,62 @@ async def health_check() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@app.get("/jobs")
+async def list_jobs(
+    queue_name: str | None = Query(default=None),
+    status: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+) -> list[dict[str, Any]]:
+    """Return recent jobs from PostgreSQL with optional queue_name and status filters."""
+    clauses: list[str] = []
+    params: list[Any] = []
+
+    if queue_name:
+        clauses.append("queue_name = %s")
+        params.append(queue_name)
+    if status:
+        clauses.append("status = %s")
+        params.append(status)
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    params.append(limit)
+
+    async with await psycopg.AsyncConnection.connect(POSTGRES_DSN) as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                f"""
+                SELECT id, queue_name, job_type, status, attempts, max_retries,
+                       worker_id, last_error, created_at, updated_at
+                FROM jobs
+                {where_sql}
+                ORDER BY created_at DESC
+                LIMIT %s;
+                """,
+                params,
+            )
+            rows = await cur.fetchall()
+
+    return [
+        {
+            "id": str(r[0]),
+            "queue_name": r[1],
+            "job_type": r[2],
+            "status": r[3],
+            "attempts": r[4],
+            "max_retries": r[5],
+            "worker_id": r[6],
+            "last_error": r[7],
+            "created_at": r[8].isoformat() if r[8] else None,
+            "updated_at": r[9].isoformat() if r[9] else None,
+        }
+        for r in rows
+    ]
+
+
+@app.get("/dashboard", response_class=HTMLResponse, include_in_schema=False)
+async def observability_dashboard() -> HTMLResponse:
+    """Serve the live TaskForge observability dashboard."""
+    return HTMLResponse(content=DASHBOARD_HTML_PATH.read_text(encoding="utf-8"))
 @app.post("/jobs", response_model=EnqueueResponse, status_code=202)
 async def enqueue_job(req: EnqueueRequest) -> EnqueueResponse:
     """Submit a new background job (or return existing job_id if idempotency_key matches)."""

@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TaskForge — Observability Dashboard</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --border: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --green: #22c55e;
+      --yellow: #eab308;
+      --red: #ef4444;
+      --purple: #a855f7;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 24px;
+      line-height: 1.5;
+    }
+    .container { max-width: 1150px; margin: 0 auto; }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 24px;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    h1 { font-size: 1.5rem; letter-spacing: -0.02em; }
+    .controls { display: flex; gap: 10px; align-items: center; }
+    input, select, button {
+      background: var(--card);
+      color: var(--text);
+      border: 1px solid var(--border);
+      padding: 8px 12px;
+      border-radius: 6px;
+      font-size: 0.9rem;
+    }
+    button {
+      background: var(--accent);
+      color: #0f172a;
+      font-weight: 600;
+      border: none;
+      cursor: pointer;
+    }
+    button:hover { opacity: 0.9; }
+    .btn-replay {
+      background: var(--red);
+      color: #fff;
+      padding: 4px 10px;
+      font-size: 0.8rem;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      gap: 16px;
+      margin-bottom: 24px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 18px;
+    }
+    .card-label { color: var(--muted); font-size: 0.85rem; text-transform: uppercase; }
+    .card-value { font-size: 2rem; font-weight: 700; margin-top: 6px; }
+    .c-ready { color: var(--accent); }
+    .c-processing { color: var(--yellow); }
+    .c-delayed { color: var(--purple); }
+    .c-dlq { color: var(--red); }
+
+    .enqueue-bar {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 24px;
+    }
+    .enqueue-bar input { flex: 1; min-width: 160px; }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+    }
+    th, td {
+      padding: 12px 14px;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+      font-size: 0.88rem;
+    }
+    th { color: var(--muted); font-weight: 600; background: #162033; }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      text-transform: uppercase;
+    }
+    .b-completed { background: rgba(34, 197, 94, 0.15); color: var(--green); }
+    .b-pending { background: rgba(56, 189, 248, 0.15); color: var(--accent); }
+    .b-processing { background: rgba(234, 179, 8, 0.15); color: var(--yellow); }
+    .b-retrying { background: rgba(168, 85, 247, 0.15); color: var(--purple); }
+    .b-dlq { background: rgba(239, 68, 68, 0.15); color: var(--red); }
+    .mono { font-family: ui-monospace, monospace; font-size: 0.82rem; color: var(--muted); }
+    .error-cell { color: #fca5a5; max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>TaskForge Observability</h1>
+      <div class="controls">
+        <label for="queueInput" style="color: var(--muted); font-size: 0.85rem;">Queue:</label>
+        <input id="queueInput" type="text" value="default" />
+        <select id="statusFilter">
+          <option value="">All Statuses</option>
+          <option value="pending">pending</option>
+          <option value="processing">processing</option>
+          <option value="completed">completed</option>
+          <option value="retrying">retrying</option>
+          <option value="dlq">dlq</option>
+        </select>
+        <button onclick="refreshAll()">Refresh</button>
+      </div>
+    </header>
+
+    <!-- Live Redis Queue Depth KPIs -->
+    <div class="grid">
+      <div class="card">
+        <div class="card-label">Ready (Redis List)</div>
+        <div id="stat-ready" class="card-value c-ready">0</div>
+      </div>
+      <div class="card">
+        <div class="card-label">Processing (Leased)</div>
+        <div id="stat-processing" class="card-value c-processing">0</div>
+      </div>
+      <div class="card">
+        <div class="card-label">Delayed / Retrying</div>
+        <div id="stat-delayed" class="card-value c-delayed">0</div>
+      </div>
+      <div class="card">
+        <div class="card-label">Dead-Letter Queue</div>
+        <div id="stat-dlq" class="card-value c-dlq">0</div>
+      </div>
+    </div>
+
+    <!-- Quick Enqueue Form for Live Demos -->
+    <div class="card" style="margin-bottom: 24px;">
+      <div class="card-label" style="margin-bottom: 10px;">Quick Enqueue Test Job</div>
+      <div class="enqueue-bar" style="margin-bottom: 0;">
+        <input id="jobTypeInput" type="text" placeholder="job_type (e.g. send_email)" value="send_email" />
+        <input id="payloadInput" type="text" placeholder='JSON payload' value='{"to": "demo@taskforge.dev"}' />
+        <input id="delayInput" type="number" min="0" value="0" style="max-width: 120px;" title="Delay (ms)" />
+        <button onclick="enqueueTestJob()">Enqueue Job</button>
+      </div>
+    </div>
+
+    <!-- Recent Jobs Table -->
+    <table>
+      <thead>
+        <tr>
+          <th>Job ID</th>
+          <th>Type</th>
+          <th>Status</th>
+          <th>Attempts</th>
+          <th>Worker</th>
+          <th>Last Error</th>
+          <th>Action</th>
+        </tr>
+      </thead>
+      <tbody id="jobsBody">
+        <tr><td colspan="7" style="text-align: center; color: var(--muted);">Loading...</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <script>
+    async function refreshStats(queueName) {
+      const res = await fetch(`/queues/${encodeURIComponent(queueName)}/stats`);
+      if (!res.ok) return;
+      const data = await res.json();
+      document.getElementById("stat-ready").textContent = data.ready;
+      document.getElementById("stat-processing").textContent = data.processing;
+      document.getElementById("stat-delayed").textContent = data.delayed;
+      document.getElementById("stat-dlq").textContent = data.dlq;
+    }
+
+    async function refreshJobs(queueName, status) {
+      const params = new URLSearchParams({ limit: "50" });
+      if (queueName) params.set("queue_name", queueName);
+      if (status) params.set("status", status);
+
+      const res = await fetch(`/jobs?${params.toString()}`);
+      if (!res.ok) return;
+      const jobs = await res.json();
+
+      const tbody = document.getElementById("jobsBody");
+      if (jobs.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="7" style="text-align:center;color:var(--muted);">No jobs found for this filter.</td></tr>`;
+        return;
+      }
+
+      tbody.innerHTML = jobs.map(j => `
+        <tr>
+          <td class="mono" title="${j.id}">${j.id.slice(0, 8)}...</td>
+          <td>${j.job_type}</td>
+          <td><span class="badge b-${j.status}">${j.status}</span></td>
+          <td>${j.attempts} / ${j.max_retries}</td>
+          <td class="mono">${j.worker_id || "—"}</td>
+          <td class="error-cell" title="${j.last_error || ""}">${j.last_error || "—"}</td>
+          <td>
+            ${j.status === "dlq"
+              ? `<button class="btn-replay" onclick="replayJob('${j.id}')">Replay</button>`
+              : "—"}
+          </td>
+        </tr>
+      `).join("");
+    }
+
+    async function enqueueTestJob() {
+      const queueName = document.getElementById("queueInput").value.trim() || "default";
+      const jobType = document.getElementById("jobTypeInput").value.trim();
+      const delayMs = parseInt(document.getElementById("delayInput").value, 10) || 0;
+
+      let payload = {};
+      try {
+        payload = JSON.parse(document.getElementById("payloadInput").value);
+      } catch (err) {
+        alert("Invalid JSON payload");
+        return;
+      }
+
+      await fetch("/jobs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          job_type: jobType,
+          payload,
+          queue_name: queueName,
+          delay_ms: delayMs
+        })
+      });
+      refreshAll();
+    }
+
+    async function replayJob(jobId) {
+      await fetch(`/jobs/${jobId}/replay`, { method: "POST" });
+      refreshAll();
+    }
+
+    async function refreshAll() {
+      const queueName = document.getElementById("queueInput").value.trim() || "default";
+      const status = document.getElementById("statusFilter").value;
+      await Promise.all([refreshStats(queueName), refreshJobs(queueName, status)]);
+    }
+
+    // Initial load + poll every 2 seconds
+    refreshAll();
+    setInterval(refreshAll, 2000);
+  </script>
+</body>
+</html>
