@@ -26,6 +26,12 @@ class RedisQueueScripts:
         self._reap_expired_script = self.redis_client.register_script(
             (LUA_DIR / "reap_expired.lua").read_text(encoding="utf-8")
         )
+        self._fail_job_script = self.redis_client.register_script(
+            (LUA_DIR / "fail_job.lua").read_text(encoding="utf-8")
+        )
+        self._promote_delayed_script = self.redis_client.register_script(
+            (LUA_DIR / "promote_delayed.lua").read_text(encoding="utf-8")
+        )
 
     @staticmethod
     def _ready_key(queue_name: str) -> str:
@@ -34,6 +40,14 @@ class RedisQueueScripts:
     @staticmethod
     def _processing_key(queue_name: str) -> str:
         return f"queue:{queue_name}:processing"
+
+    @staticmethod
+    def _delayed_key(queue_name: str) -> str:
+        return f"queue:{queue_name}:delayed"
+
+    @staticmethod
+    def _dlq_key(queue_name: str) -> str:
+        return f"queue:{queue_name}:dlq"
 
     async def claim_job(
             self,
@@ -104,3 +118,37 @@ class RedisQueueScripts:
             args=[now_ms, batch_size],
         )
         return list(reaped)
+
+    async def fail_job(
+            self,
+            job_id: str,
+            queue_name: str = "default",
+            move_to_dlq: bool = False,
+            delay_ms:int = 0,
+    )->str:
+        """
+                Atomically remove a failed job from `processing` and move it to
+                either `delayed` (for retry) or `dlq`.
+                """
+        retry_at_ms = int(time.time() * 1000) + delay_ms
+        return await self._fail_job_script(
+            keys=[
+                self._processing_key(queue_name),
+                self._delayed_key(queue_name),
+                self._dlq_key(queue_name),
+            ],
+            args=[job_id, "1" if move_to_dlq else "0", retry_at_ms],
+        )
+
+    async def promote_delayed_jobs(
+            self,
+            queue_name: str = "default",
+            batch_size: int = 100,
+    ) -> list[str]:
+        """Atomically move due delayed/retrying jobs into `ready`."""
+        now_ms = int(time.time() * 1000)
+        promoted = await self._promote_delayed_script(
+            keys=[self._delayed_key(queue_name), self._ready_key(queue_name)],
+            args=[now_ms, batch_size],
+        )
+        return list(promoted)

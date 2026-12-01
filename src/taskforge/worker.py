@@ -5,6 +5,8 @@ import socket
 import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
+from datetime import datetime, timedelta, timezone
+from taskforge.backoff import compute_backoff_ms
 
 import psycopg
 import redis.asyncio as redis
@@ -33,6 +35,7 @@ class Worker:
         worker_id: str | None = None,
         redis_url: str = REDIS_URL,
         postgres_dsn: str = POSTGRES_DSN,
+        retry_base_delay_ms: int =  1_000,
     ) -> None:
         self.queue_name = queue_name
         self.concurrency = concurrency
@@ -42,6 +45,7 @@ class Worker:
         self.worker_id = worker_id or f"{socket.gethostname()}-{uuid.uuid4().hex[:8]}"
         self.redis_url = redis_url
         self.postgres_dsn = postgres_dsn
+        self.retry_base_delay_ms = retry_base_delay_ms
 
         self.redis_client: redis.Redis = redis.from_url(
             self.redis_url, decode_responses=True
@@ -148,9 +152,12 @@ class Worker:
         logger.info("Worker %s shut down cleanly.", self.worker_id)
 
     async def _run_job(self, job_id: str) -> None:
-        """Fetch job metadata from Postgres, execute the handler, and record outcome."""
+        """Fetch job metadata from Postgres, execute the handler with heartbeats, and record outcome."""
+        attempts = 1
+        max_retries = 1
+
         try:
-            # 1. Mark job as 'processing' and load its type + payload from PostgreSQL
+            # 1. Mark job as 'processing' and load its metadata from PostgreSQL
             async with await psycopg.AsyncConnection.connect(self.postgres_dsn) as conn:
                 async with conn.cursor() as cur:
                     await cur.execute(
@@ -161,7 +168,7 @@ class Worker:
                             attempts = attempts + 1,
                             updated_at = NOW()
                         WHERE id = %s
-                        RETURNING job_type, payload;
+                        RETURNING job_type, payload, attempts, max_retries;
                         """,
                         (self.worker_id, job_id),
                     )
@@ -173,21 +180,20 @@ class Worker:
                 await self.scripts.ack_job(job_id=job_id, queue_name=self.queue_name)
                 return
 
-            job_type, payload = row
+            job_type, payload, attempts, max_retries = row
             handler = self._handlers.get(job_type)
             if handler is None:
                 raise ValueError(f"No handler registered for job_type='{job_type}'")
 
-
-            #2 .Start background lease heartbeat and execute the user's async handler
+            # 2. Start background lease heartbeat and execute the user's async handler
             heartbeat_task = asyncio.create_task(self._heartbeat_loop(job_id))
             try:
-                await handler( payload)
+                await handler(payload)
             finally:
                 heartbeat_task.cancel()
-                await asyncio.gather(heartbeat_task, return_exceptions= True)
+                await asyncio.gather(heartbeat_task, return_exceptions=True)
 
-            # 3. Mark completed in PostgresSQL and remove from Redis processing set
+            # 3. Mark completed in PostgreSQL and remove from Redis processing set
             async with await psycopg.AsyncConnection.connect(self.postgres_dsn) as conn:
                 async with conn.cursor() as cur:
                     await cur.execute(
@@ -205,22 +211,65 @@ class Worker:
             await self.scripts.ack_job(job_id=job_id, queue_name=self.queue_name)
 
         except Exception as exc:
-            logger.exception("Job %s failed on worker %s", job_id, self.worker_id)
-            # Record failure in PostgreSQL (Day 7 will add exponential backoff & DLQ routing)
-            async with await psycopg.AsyncConnection.connect(self.postgres_dsn) as conn:
-                async with conn.cursor() as cur:
-                    await cur.execute(
-                        """
-                        UPDATE jobs
-                        SET status = 'retrying',
-                            last_error = %s,
-                            updated_at = NOW()
-                        WHERE id = %s;
-                        """,
-                        (str(exc), job_id),
-                    )
-                await conn.commit()
-            await self.scripts.ack_job(job_id=job_id, queue_name=self.queue_name)
+            logger.exception(
+                "Job %s failed on worker %s (attempt %d/%d)",
+                job_id,
+                self.worker_id,
+                attempts,
+                max_retries,
+            )
+            exhausted = attempts >= max_retries
+
+            if exhausted:
+                # Max retries reached -> move to Dead-Letter Queue
+                async with await psycopg.AsyncConnection.connect(self.postgres_dsn) as conn:
+                    async with conn.cursor() as cur:
+                        await cur.execute(
+                            """
+                            UPDATE jobs
+                            SET status = 'dlq',
+                                last_error = %s,
+                                updated_at = NOW()
+                            WHERE id = %s;
+                            """,
+                            (str(exc), job_id),
+                        )
+                    await conn.commit()
+
+                await self.scripts.fail_job(
+                    job_id=job_id,
+                    queue_name=self.queue_name,
+                    move_to_dlq=True,
+                )
+            else:
+                # Schedule retry with exponential backoff + jitter
+                delay_ms = compute_backoff_ms(
+                    attempt=attempts,
+                    base_delay_ms=self.retry_base_delay_ms,
+                )
+                next_run = datetime.now(timezone.utc) + timedelta(milliseconds=delay_ms)
+
+                async with await psycopg.AsyncConnection.connect(self.postgres_dsn) as conn:
+                    async with conn.cursor() as cur:
+                        await cur.execute(
+                            """
+                            UPDATE jobs
+                            SET status = 'retrying',
+                                last_error = %s,
+                                scheduled_at = %s,
+                                updated_at = NOW()
+                            WHERE id = %s;
+                            """,
+                            (str(exc), next_run, job_id),
+                        )
+                    await conn.commit()
+
+                await self.scripts.fail_job(
+                    job_id=job_id,
+                    queue_name=self.queue_name,
+                    move_to_dlq=False,
+                    delay_ms=delay_ms,
+                )
 
         finally:
             # Always release the semaphore slot so the worker can claim the next job
